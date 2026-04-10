@@ -8,8 +8,8 @@ from instagrapi.exceptions import LoginRequired, RateLimitError
 
 # ================= ACCOUNT CONFIG =================
 
-USERNAME = "username"
-PASSWORD = "pass"
+USERNAME = "hamster.35062123"
+PASSWORD = "vivu09"
 
 SESSION_FILE = f"session_{USERNAME}.json"
 
