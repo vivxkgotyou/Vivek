@@ -10,6 +10,7 @@ import logging
 import requests
 from flask import Flask
 from telegram import Update
+from telegram.error import RetryAfter, TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 # ---------------------------
@@ -85,7 +86,6 @@ def load_hosted_tokens():
                     saved = [str(t).strip() for t in data if str(t).strip()]
         except Exception:
             saved = []
-    # Also include extra tokens if user put multiple in BOT_TOKENS or tokens.txt
     for t in TOKENS[1:]:
         if t not in saved:
             saved.append(t)
@@ -113,7 +113,7 @@ slay_mode = {}
 pfp_loop_tasks = {}     
 saved_pfp_bytes = []    
 apps, bots = [], []
-delay = 0.05
+delay = 0.8
 
 logging.basicConfig(level=logging.WARNING)
 
@@ -251,16 +251,48 @@ def only_owner(func):
 # ---------------------------
 NCEMO_EMOJIS = ["😋","😝","😜","🤪","😑","🤫","🤭","🥱","🤗","😡","😠","😤","😎","🥸","😹","💫","⭐","✨","🔥","⚡"]
 
-async def bot_loop(bot, chat_id, base, mode):
+async def bot_loop(bot, chat_id, base, mode, notify_bot=None):
     i = 0
+    last_error_msg = None
     while True:
         try:
-            text = f"{base} {NCEMO_EMOJIS[i % len(NCEMO_EMOJIS)]}"
-            await bot.set_chat_title(chat_id, text)
+            emoji = NCEMO_EMOJIS[i % len(NCEMO_EMOJIS)]
+            text = f"{base} {emoji}".strip()[:128]
+            await bot.set_chat_title(chat_id=chat_id, title=text)
             i += 1
-            await asyncio.sleep(delay)
-        except Exception:
-            await asyncio.sleep(0.5)
+            last_error_msg = None
+            await asyncio.sleep(max(0.5, delay))
+        except RetryAfter as e:
+            wait_sec = float(getattr(e, "retry_after", 2)) + 0.5
+            await asyncio.sleep(wait_sec)
+        except TelegramError as e:
+            err_str = str(e)
+            if "not modified" in err_str.lower():
+                i += 1
+                await asyncio.sleep(max(0.5, delay))
+                continue
+            if err_str != last_error_msg and notify_bot:
+                last_error_msg = err_str
+                try:
+                    await notify_bot.send_message(
+                        chat_id=chat_id,
+                        text=f"⚠️ Name changer error ({bot.username or bot.id}): {err_str}"
+                    )
+                except Exception:
+                    pass
+            await asyncio.sleep(1.5)
+        except Exception as e:
+            err_str = str(e)
+            if err_str != last_error_msg and notify_bot:
+                last_error_msg = err_str
+                try:
+                    await notify_bot.send_message(
+                        chat_id=chat_id,
+                        text=f"⚠️ Name changer error: {err_str}"
+                    )
+                except Exception:
+                    pass
+            await asyncio.sleep(1.5)
 
 async def pfp_loop_task(bot, chat_id):
     while True:
@@ -459,12 +491,14 @@ async def gcnc(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await update.message.reply_text("⚠️ Syntax Error: `/gcnc <text>`", parse_mode="Markdown")
     base = " ".join(context.args)
     chat_id = update.message.chat_id
-    await update.message.reply_text("🚀 Group name loop initiated successfully.")
     group_tasks.setdefault(chat_id, {})
-    for bot in bots:
-        if bot.id not in group_tasks[chat_id]:
-            task = asyncio.create_task(bot_loop(bot, chat_id, base, "raid"))
-            group_tasks[chat_id][bot.id] = task
+    for existing_task in list(group_tasks[chat_id].values()):
+        existing_task.cancel()
+    group_tasks[chat_id] = {}
+    for bot in list(bots):
+        task = asyncio.create_task(bot_loop(bot, chat_id, base, "raid", notify_bot=context.bot))
+        group_tasks[chat_id][bot.id] = task
+    await update.message.reply_text("🚀 Group name loop initiated successfully.")
 
 @only_sudo
 async def ncemo(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -472,12 +506,14 @@ async def ncemo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await update.message.reply_text("⚠️ Syntax Error: `/ncemo <text>`", parse_mode="Markdown")
     base = " ".join(context.args)
     chat_id = update.message.chat_id
-    await update.message.reply_text("✨ Emoji rotation loop initiated.")
     group_tasks.setdefault(chat_id, {})
-    for bot in bots:
-        if bot.id not in group_tasks[chat_id]:
-            task = asyncio.create_task(bot_loop(bot, chat_id, base, "emoji"))
-            group_tasks[chat_id][bot.id] = task
+    for existing_task in list(group_tasks[chat_id].values()):
+        existing_task.cancel()
+    group_tasks[chat_id] = {}
+    for bot in list(bots):
+        task = asyncio.create_task(bot_loop(bot, chat_id, base, "emoji", notify_bot=context.bot))
+        group_tasks[chat_id][bot.id] = task
+    await update.message.reply_text("✨ Emoji rotation loop initiated.")
 
 @only_sudo
 async def pausegcnc(update: Update, context: ContextTypes.DEFAULT_TYPE):
