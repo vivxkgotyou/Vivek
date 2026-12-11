@@ -8,7 +8,7 @@ import time
 import random
 import logging
 import requests
-from flask import Flask
+from flask import Flask, jsonify
 from telegram import Update
 from telegram.error import RetryAfter, TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
@@ -105,7 +105,7 @@ hosted_tokens = save_hosted_tokens(load_hosted_tokens())
 awaiting_token_input = False
 
 group_tasks = {}         
-swipe_tasks = {}         # Stores message_id: asyncio.Task
+swipe_tasks = {}         # Stores (chat_id, message_id): asyncio.Task
 autoreply_targets = {}   # Stores user_id: text
 spam_tasks = {}          # Stores chat_id: asyncio.Task
 poll_tasks = {}          # Stores chat_id: asyncio.Task
@@ -113,113 +113,315 @@ slay_mode = {}
 pfp_loop_tasks = {}     
 saved_pfp_bytes = []    
 apps, bots = [], []
-delay = 0.8
+delay = 1.5
 
 logging.basicConfig(level=logging.WARNING)
 
 # ---------------------------
-# FLASK WEB APP (DASHBOARD)
+# FLASK WEB APP (DESIGNABLE MENU + LIVE STATS)
 # ---------------------------
 app_flask = Flask(__name__)
 
+def _active_loops_count():
+    g_cnt = sum(len(v) for v in group_tasks.values())
+    p_cnt = sum(len(v) for v in pfp_loop_tasks.values())
+    return g_cnt + len(swipe_tasks) + len(spam_tasks) + len(poll_tasks) + p_cnt
+
+@app_flask.route("/api/stats")
+def api_stats():
+    return jsonify({
+        "status": "ONLINE",
+        "delay": delay,
+        "total_bots": len(bots),
+        "hosted_child_bots": len(hosted_tokens),
+        "active_loops": _active_loops_count(),
+        "slay_chats": len(slay_mode),
+        "autoreply_targets": len(autoreply_targets),
+        "admins": len(SUDO_USERS)
+    })
+
 @app_flask.route("/")
+@app_flask.route("/health")
 def index():
-    return """
+    total_bots_now = len(bots)
+    child_count_now = len(hosted_tokens)
+    active_loops_now = _active_loops_count()
+    delay_now = delay
+
+    return f"""
     <!DOCTYPE html>
     <html lang="en">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>VIVEK SAMRAJYA - Ultimate Control Center</title>
+        <title>VIVEK SAMRAJYA • Command Menu & Live Panel</title>
         <style>
-            * { margin: 0; padding: 0; box-sizing: border-box; }
-            body {
-                background-color: #070707;
-                color: #ffffff;
-                font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-                height: 100vh;
+            :root {{
+                --bg: #07070b;
+                --card: rgba(18, 18, 26, 0.88);
+                --border: rgba(255, 50, 75, 0.35);
+                --accent: #ff2a4b;
+                --accent-glow: rgba(255, 42, 75, 0.45);
+                --text: #f5f5fa;
+                --muted: #a1a1b5;
+                --ok: #19e68c;
+            }}
+            * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+            body {{
+                background: radial-gradient(circle at top, #1b0910 0%, var(--bg) 58%);
+                color: var(--text);
+                font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+                min-height: 100vh;
+                padding: 32px 18px 56px;
+            }}
+            .wrap {{
+                max-width: 1060px;
+                margin: 0 auto;
+            }}
+            .hero {{
+                background: var(--card);
+                border: 1px solid var(--border);
+                border-radius: 22px;
+                padding: 28px 26px;
+                box-shadow: 0 18px 45px rgba(0,0,0,0.55), 0 0 28px var(--accent-glow);
                 display: flex;
-                justify-content: center;
+                flex-wrap: wrap;
                 align-items: center;
-                overflow: hidden;
-            }
-            .container {
-                text-align: center;
-                background: rgba(15, 15, 15, 0.9);
-                border: 2px solid #ff2222;
-                padding: 50px 70px;
-                border-radius: 24px;
-                box-shadow: 0 0 40px rgba(255, 34, 34, 0.5);
-            }
-            h1 {
-                font-family: 'Georgia', serif;
-                font-size: 3rem;
+                justify-content: space-between;
+                gap: 18px;
+                margin-bottom: 24px;
+            }}
+            .brand h1 {{
+                font-size: 2.15rem;
                 font-weight: 900;
-                font-style: italic;
-                color: #ff3333;
-                text-shadow: 0 0 20px rgba(255, 0, 0, 0.9);
-                letter-spacing: 3px;
-                margin-bottom: 20px;
-            }
-            .subtitle {
-                font-size: 1.1rem;
-                color: #aaaaaa;
                 letter-spacing: 2px;
-                margin-bottom: 30px;
+                background: linear-gradient(90deg, #ff3b5c, #ff8a65);
+                -webkit-background-clip: text;
+                -webkit-text-fill-color: transparent;
+            }}
+            .brand p {{
+                color: var(--muted);
+                margin-top: 6px;
+                font-size: 0.96rem;
+            }}
+            .badge-row {{
+                display: flex;
+                align-items: center;
+                gap: 10px;
+                flex-wrap: wrap;
+            }}
+            .pill {{
+                padding: 8px 14px;
+                border-radius: 999px;
+                font-size: 0.85rem;
+                font-weight: 700;
+                background: rgba(25, 230, 140, 0.12);
+                color: var(--ok);
+                border: 1px solid rgba(25, 230, 140, 0.35);
+            }}
+            .pill.ver {{
+                background: rgba(255, 42, 75, 0.14);
+                color: #ff758a;
+                border-color: rgba(255, 42, 75, 0.4);
+            }}
+            .stats {{
+                display: grid;
+                grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+                gap: 14px;
+                margin-bottom: 26px;
+            }}
+            .stat-box {{
+                background: var(--card);
+                border: 1px solid rgba(255,255,255,0.08);
+                border-radius: 16px;
+                padding: 18px;
+            }}
+            .stat-label {{
+                font-size: 0.8rem;
                 text-transform: uppercase;
-            }
-            .chakra-loader {
-                width: 90px;
-                height: 90px;
-                border: 6px dashed #ff2222;
-                border-top: 6px solid transparent;
-                border-radius: 50%;
-                margin: 0 auto 25px auto;
-                animation: spin 1s linear infinite;
-                box-shadow: 0 0 25px rgba(255, 0, 0, 0.7);
-            }
-            @keyframes spin {
-                0% { transform: rotate(0deg); }
-                100% { transform: rotate(360deg); }
-            }
-            .status {
+                letter-spacing: 1px;
+                color: var(--muted);
+            }}
+            .stat-val {{
+                font-size: 1.75rem;
+                font-weight: 800;
+                margin-top: 6px;
+                color: #ffffff;
+            }}
+            .section-title {{
                 font-size: 1.15rem;
-                color: #00ff66;
-                font-weight: bold;
-                letter-spacing: 1.5px;
-                background: rgba(0, 255, 102, 0.12);
-                padding: 10px 20px;
-                border-radius: 10px;
-                display: inline-block;
-                border: 1px solid rgba(0, 255, 102, 0.4);
-                box-shadow: 0 0 15px rgba(0, 255, 102, 0.2);
-            }
+                font-weight: 800;
+                margin-bottom: 14px;
+                letter-spacing: 0.6px;
+                color: #ff9aa9;
+            }}
+            .grid {{
+                display: grid;
+                grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+                gap: 16px;
+            }}
+            .card {{
+                background: var(--card);
+                border: 1px solid rgba(255,255,255,0.08);
+                border-radius: 18px;
+                padding: 20px;
+                transition: transform 0.18s ease, border-color 0.18s ease;
+            }}
+            .card:hover {{
+                transform: translateY(-2px);
+                border-color: var(--border);
+            }}
+            .card h3 {{
+                font-size: 1.05rem;
+                margin-bottom: 12px;
+                color: #ffffff;
+                display: flex;
+                align-items: center;
+                gap: 8px;
+            }}
+            .cmd-list {{
+                list-style: none;
+                display: flex;
+                flex-direction: column;
+                gap: 9px;
+            }}
+            .cmd-list li {{
+                font-size: 0.9rem;
+                color: var(--muted);
+                line-height: 1.4;
+                display: flex;
+                flex-direction: column;
+                gap: 2px;
+            }}
+            code {{
+                color: #ff6b81;
+                background: rgba(255, 42, 75, 0.12);
+                padding: 2px 7px;
+                border-radius: 6px;
+                font-size: 0.86rem;
+                width: fit-content;
+            }}
+            .footer {{
+                margin-top: 26px;
+                text-align: center;
+                color: var(--muted);
+                font-size: 0.85rem;
+            }}
         </style>
     </head>
     <body>
-        <div class="container">
-            <div class="chakra-loader"></div>
-            <h1><i>VIVEK SAMRAJYA</i></h1>
-            <div class="subtitle">⚡ High-Performance Multi-Bot Architecture ⚡</div>
-            <div class="status">🚀 Status: Fully Operational & Online 24/7</div>
+        <div class="wrap">
+            <div class="hero">
+                <div class="brand">
+                    <h1>VIVEK SAMRAJYA</h1>
+                    <p>Single-Hoster Controller • Sequential Title Rotation • Live Command Menu</p>
+                </div>
+                <div class="badge-row">
+                    <span class="pill">● ONLINE</span>
+                    <span class="pill ver">UI v2.4 • UPDATED</span>
+                </div>
+            </div>
+
+            <div class="stats">
+                <div class="stat-box">
+                    <div class="stat-label">Total Active Bots</div>
+                    <div class="stat-val" id="s-bots">{total_bots_now}</div>
+                </div>
+                <div class="stat-box">
+                    <div class="stat-label">Hosted Child Tokens</div>
+                    <div class="stat-val" id="s-child">{child_count_now}</div>
+                </div>
+                <div class="stat-box">
+                    <div class="stat-label">Active Loops</div>
+                    <div class="stat-val" id="s-loops">{active_loops_now}</div>
+                </div>
+                <div class="stat-box">
+                    <div class="stat-label">Current Delay</div>
+                    <div class="stat-val" id="s-delay">{delay_now}s</div>
+                </div>
+            </div>
+
+            <div class="section-title">⚡ COMMAND MENU SUITE</div>
+            <div class="grid">
+                <div class="card">
+                    <h3>👑 Token Hoster (Owner)</h3>
+                    <ul class="cmd-list">
+                        <li><code>/start</code><span>DM mein token input prompt open karega</span></li>
+                        <li><code>/addtoken &lt;token&gt;</code><span>Naya bot token host karega</span></li>
+                        <li><code>/tokenlist</code><span>Hosted tokens ki list dikhayega</span></li>
+                        <li><code>/deltoken &lt;no&gt;</code><span>Hosted bot ko stop &amp; remove karega</span></li>
+                    </ul>
+                </div>
+
+                <div class="card">
+                    <h3>🌀 Group Name &amp; Loop Control</h3>
+                    <ul class="cmd-list">
+                        <li><code>/gcnc &lt;text&gt;</code><span>Sequential group title loop start</span></li>
+                        <li><code>/ncemo &lt;text&gt;</code><span>Emoji suffix title rotation loop</span></li>
+                        <li><code>/pausegcnc</code><span>Current chat ke title loops stop</span></li>
+                        <li><code>/pauseall</code> &amp; <code>/delay &lt;sec&gt;</code><span>Sab loops stop / speed control</span></li>
+                    </ul>
+                </div>
+
+                <div class="card">
+                    <h3>⚔️ Target, Spam &amp; Slay</h3>
+                    <ul class="cmd-list">
+                        <li><code>/swipe &lt;text&gt;</code> &amp; <code>/swipeend</code><span>Replied message par swipe start/stop</span></li>
+                        <li><code>/autoreply &lt;text&gt;</code> &amp; <code>/autoreplyend</code><span>Target user auto-reply on/off</span></li>
+                        <li><code>/spam &lt;text&gt;</code> &amp; <code>/spamend</code><span>Chat spam start/stop</span></li>
+                        <li><code>/poll &lt;text&gt;</code> &amp; <code>/slay &lt;text&gt;</code><span>Poll spam &amp; group slay prefix mode</span></li>
+                    </ul>
+                </div>
+
+                <div class="card">
+                    <h3>🖼 Profile, Identity &amp; Admin</h3>
+                    <ul class="cmd-list">
+                        <li><code>/dp</code> &amp; <code>/name &lt;text&gt;</code><span>Bot DP aur first name update</span></li>
+                        <li><code>/startpfp</code> &amp; <code>/stoppfp</code><span>Group PFP rotation loop on/off</span></li>
+                        <li><code>/addadmin</code> &amp; <code>/deladmin</code><span>Reply se sudo admin add/remove</span></li>
+                        <li><code>/adminlist</code>, <code>/ping</code>, <code>/myid</code><span>Admins, latency aur user ID</span></li>
+                    </ul>
+                </div>
+            </div>
+
+            <div class="footer">
+                Auto-refreshing live metrics every 5s • VIVEK SAMRAJYA Control Core
+            </div>
         </div>
+
+        <script>
+            async function refreshStats() {{
+                try {{
+                    const r = await fetch('/api/stats', {{ cache: 'no-store' }});
+                    if (!r.ok) return;
+                    const d = await r.json();
+                    document.getElementById('s-bots').textContent = d.total_bots;
+                    document.getElementById('s-child').textContent = d.hosted_child_bots;
+                    document.getElementById('s-loops').textContent = d.active_loops;
+                    document.getElementById('s-delay').textContent = d.delay + 's';
+                }} catch (e) {{}}
+            }}
+            setInterval(refreshStats, 5000);
+        </script>
     </body>
     </html>
     """
 
 def run_flask():
     port = int(os.environ.get("PORT", 8080))
-    app_flask.run(host="0.0.0.0", port=port)
+    app_flask.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
 
 # ---------------------------
 # SELF-PING MECHANISM
 # ---------------------------
 def self_ping():
-    app_url = os.environ.get("RENDER_EXTERNAL_URL", "http://127.0.0.1:8080")
+    port = int(os.environ.get("PORT", 8080))
+    app_url = (os.environ.get("RENDER_EXTERNAL_URL") or f"http://127.0.0.1:{port}").rstrip("/")
+    target = f"{app_url}/health"
     while True:
         try:
-            time.sleep(300)
-            requests.get(app_url)
+            time.sleep(240)
+            requests.get(target, timeout=10)
         except Exception:
             pass
 
@@ -251,36 +453,64 @@ def only_owner(func):
 # ---------------------------
 NCEMO_EMOJIS = ["😋","😝","😜","🤪","😑","🤫","🤭","🥱","🤗","😡","😠","😤","😎","🥸","😹","💫","⭐","✨","🔥","⚡"]
 
-async def bot_loop(bot, chat_id, base, mode, notify_bot=None):
+def get_title_pool():
+    children = [b for b in bots if b.token != HOSTER_TOKEN]
+    return children if children else list(bots)
+
+async def bot_loop(chat_id, base, mode, notify_bot=None):
     i = 0
     last_error_msg = None
+    last_title = None
     while True:
+        pool = get_title_pool()
+        if not pool:
+            await asyncio.sleep(1.0)
+            continue
+
+        bot = pool[i % len(pool)]
         try:
             emoji = NCEMO_EMOJIS[i % len(NCEMO_EMOJIS)]
-            text = f"{base} {emoji}".strip()[:128]
+            if mode == "emoji":
+                text = f"{base} {emoji} {NCEMO_EMOJIS[(i + 3) % len(NCEMO_EMOJIS)]}".strip()[:128]
+            else:
+                text = f"{base} {emoji} #{(i % 99) + 1}".strip()[:128]
+
+            if text == last_title:
+                text = f"{base} {emoji} {(i + 1)}".strip()[:128]
+
             await bot.set_chat_title(chat_id=chat_id, title=text)
+            last_title = text
             i += 1
             last_error_msg = None
-            await asyncio.sleep(max(0.5, delay))
+            await asyncio.sleep(max(1.2, delay))
         except RetryAfter as e:
-            wait_sec = float(getattr(e, "retry_after", 2)) + 0.5
+            wait_sec = float(getattr(e, "retry_after", 5)) + 1.0
+            if notify_bot and wait_sec >= 5:
+                try:
+                    await notify_bot.send_message(
+                        chat_id=chat_id,
+                        text=f"⏳ Telegram flood limit hit. Waiting {int(wait_sec)}s before continuing..."
+                    )
+                except Exception:
+                    pass
             await asyncio.sleep(wait_sec)
         except TelegramError as e:
             err_str = str(e)
             if "not modified" in err_str.lower():
                 i += 1
-                await asyncio.sleep(max(0.5, delay))
+                await asyncio.sleep(max(1.2, delay))
                 continue
             if err_str != last_error_msg and notify_bot:
                 last_error_msg = err_str
                 try:
                     await notify_bot.send_message(
                         chat_id=chat_id,
-                        text=f"⚠️ Name changer error ({bot.username or bot.id}): {err_str}"
+                        text=f"⚠️ Title loop error: {err_str}"
                     )
                 except Exception:
                     pass
-            await asyncio.sleep(1.5)
+            i += 1
+            await asyncio.sleep(2.0)
         except Exception as e:
             err_str = str(e)
             if err_str != last_error_msg and notify_bot:
@@ -288,11 +518,12 @@ async def bot_loop(bot, chat_id, base, mode, notify_bot=None):
                 try:
                     await notify_bot.send_message(
                         chat_id=chat_id,
-                        text=f"⚠️ Name changer error: {err_str}"
+                        text=f"⚠️ Title loop error: {err_str}"
                     )
                 except Exception:
                     pass
-            await asyncio.sleep(1.5)
+            i += 1
+            await asyncio.sleep(2.0)
 
 async def pfp_loop_task(bot, chat_id):
     while True:
@@ -304,7 +535,6 @@ async def pfp_loop_task(bot, chat_id):
         except Exception:
             await asyncio.sleep(1)
 
-# FIXED SWIPE WORKER (Uses chat_id and message_id directly for non-stop looping)
 async def swipe_worker(bot, chat_id, message_id, text):
     while True:
         try:
@@ -484,7 +714,6 @@ async def ping_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def myid(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"🆔 Your Unique Telegram ID: `{update.effective_user.id}`", parse_mode="Markdown")
 
-# --- Group Loop Commands ---
 @only_sudo
 async def gcnc(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
@@ -494,10 +723,9 @@ async def gcnc(update: Update, context: ContextTypes.DEFAULT_TYPE):
     group_tasks.setdefault(chat_id, {})
     for existing_task in list(group_tasks[chat_id].values()):
         existing_task.cancel()
-    group_tasks[chat_id] = {}
-    for bot in list(bots):
-        task = asyncio.create_task(bot_loop(bot, chat_id, base, "raid", notify_bot=context.bot))
-        group_tasks[chat_id][bot.id] = task
+    group_tasks[chat_id] = {
+        "title_loop": asyncio.create_task(bot_loop(chat_id, base, "raid", notify_bot=context.bot))
+    }
     await update.message.reply_text("🚀 Group name loop initiated successfully.")
 
 @only_sudo
@@ -509,16 +737,15 @@ async def ncemo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     group_tasks.setdefault(chat_id, {})
     for existing_task in list(group_tasks[chat_id].values()):
         existing_task.cancel()
-    group_tasks[chat_id] = {}
-    for bot in list(bots):
-        task = asyncio.create_task(bot_loop(bot, chat_id, base, "emoji", notify_bot=context.bot))
-        group_tasks[chat_id][bot.id] = task
+    group_tasks[chat_id] = {
+        "title_loop": asyncio.create_task(bot_loop(chat_id, base, "emoji", notify_bot=context.bot))
+    }
     await update.message.reply_text("✨ Emoji rotation loop initiated.")
 
 @only_sudo
 async def pausegcnc(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.message.chat_id
-    if chat_id in group_tasks:
+    if chat_id in group_tasks and group_tasks[chat_id]:
         for task in group_tasks[chat_id].values():
             task.cancel()
         group_tasks[chat_id] = {}
@@ -559,7 +786,6 @@ async def delay_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except ValueError:
         await update.message.reply_text("⚠️ Invalid numerical format.")
 
-# --- Fixed Swipe Command ---
 @only_sudo
 async def swipe_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message.reply_to_message:
@@ -577,7 +803,7 @@ async def swipe_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if bots:
         task = asyncio.create_task(swipe_worker(bots[0], chat_id, msg_id, text))
         swipe_tasks[msg_id] = task
-        await update.message.reply_text(f"⚡ Continuous high-speed swipe loop started on the replied message.", parse_mode="Markdown")
+        await update.message.reply_text("⚡ Continuous high-speed swipe loop started on the replied message.", parse_mode="Markdown")
     else:
         await update.message.reply_text("⚠️ No active bot instances available.")
 
@@ -589,7 +815,7 @@ async def swipeend_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if msg_id in swipe_tasks:
         swipe_tasks[msg_id].cancel()
         del swipe_tasks[msg_id]
-        await update.message.reply_text(f"🛑 Swipe loop stopped for this message.", parse_mode="Markdown")
+        await update.message.reply_text("🛑 Swipe loop stopped for this message.", parse_mode="Markdown")
     else:
         await update.message.reply_text("⚠️ No active swipe loop running for this message.")
 
@@ -630,7 +856,7 @@ async def spam_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if bots:
         task = asyncio.create_task(spam_worker(bots[0], chat_id, text))
         spam_tasks[chat_id] = task
-        await update.message.reply_text(f"💥 Continuous chat spam started.", parse_mode="Markdown")
+        await update.message.reply_text("💥 Continuous chat spam started.", parse_mode="Markdown")
     else:
         await update.message.reply_text("⚠️ No active bot instances available.")
 
@@ -640,7 +866,7 @@ async def spamend_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if chat_id in spam_tasks:
         spam_tasks[chat_id].cancel()
         del spam_tasks[chat_id]
-        await update.message.reply_text(f"🛑 Chat spam loop stopped.", parse_mode="Markdown")
+        await update.message.reply_text("🛑 Chat spam loop stopped.", parse_mode="Markdown")
     else:
         await update.message.reply_text("⚠️ No active spam loop found in this chat.")
 
@@ -658,7 +884,7 @@ async def poll_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if bots:
         task = asyncio.create_task(poll_worker(bots[0], chat_id, question_text))
         poll_tasks[chat_id] = task
-        await update.message.reply_text(f"📊 Continuous custom poll spam started.", parse_mode="Markdown")
+        await update.message.reply_text("📊 Continuous custom poll spam started.", parse_mode="Markdown")
     else:
         await update.message.reply_text("⚠️ No active bot instances available.")
 
@@ -668,7 +894,7 @@ async def pollend_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if chat_id in poll_tasks:
         poll_tasks[chat_id].cancel()
         del poll_tasks[chat_id]
-        await update.message.reply_text(f"🛑 Poll spam stopped in this chat.", parse_mode="Markdown")
+        await update.message.reply_text("🛑 Poll spam stopped in this chat.", parse_mode="Markdown")
     else:
         await update.message.reply_text("⚠️ No active poll spam found in this chat.")
 
@@ -690,7 +916,6 @@ async def stopslay_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await update.message.reply_text("⚠️ Slay mode is not active in this chat.")
 
-# --- Profile & Identity Controls ---
 @only_sudo
 async def dp_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message.reply_to_message or not update.message.reply_to_message.photo:
@@ -757,7 +982,6 @@ async def stoppfp_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await update.message.reply_text("⚠️ No active PFP loop running in this chat.")
 
-# --- Strict Owner-Protected Admin Management ---
 @only_owner
 async def addadmin(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message.reply_to_message:
@@ -788,7 +1012,6 @@ async def adminlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
     admins = "\n".join([f"• `{uid}`" + (" (Owner)" if uid == OWNER_ID else "") for uid in SUDO_USERS])
     await update.message.reply_text(f"👑 **Authorized Administrator Roster:**\n\n{admins}", parse_mode="Markdown")
 
-# --- Auto-Reply & Token Input Trigger Engine ---
 async def auto_replies(update: Update, context: ContextTypes.DEFAULT_TYPE):
     global awaiting_token_input
     if not update.message or not update.message.from_user:
@@ -810,9 +1033,6 @@ async def auto_replies(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text = f"{prefix} {random.choice(NCEMO_EMOJIS)}"
         asyncio.create_task(update.message.reply_text(text))
 
-# ---------------------------
-# BUILD APP & HIGH-PERFORMANCE POLLING
-# ---------------------------
 def build_app(token):
     app = (
         Application.builder()
