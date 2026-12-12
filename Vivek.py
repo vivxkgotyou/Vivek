@@ -113,9 +113,10 @@ slay_mode = {}
 pfp_loop_tasks = {}     
 saved_pfp_bytes = []    
 apps, bots = [], []
-delay = 0.5
-nc_delay = 0.8
-nc_pause = 2.0
+delay = 0.3
+nc_delay = 0.2
+nc_pause = 0.0
+bot_cooldowns = {}       # Stores bot.token: unlock_timestamp
 
 logging.basicConfig(level=logging.WARNING)
 
@@ -319,11 +320,11 @@ def index():
             <div class="hero">
                 <div class="brand">
                     <h1>VIVEK SAMRAJYA</h1>
-                    <p>Single-Hoster Controller • All-Bots Simultaneous Burst • Live Command Menu</p>
+                    <p>Single-Hoster Controller • Simultaneous All-Bot Burst • Live Command Menu</p>
                 </div>
                 <div class="badge-row">
                     <span class="pill">● ONLINE</span>
-                    <span class="pill ver">UI v2.6 • ALL-BOTS BURST</span>
+                    <span class="pill ver">UI v2.7 • TURBO BURST</span>
                 </div>
             </div>
 
@@ -362,9 +363,9 @@ def index():
                     <h3>🌀 Group Name &amp; Loop Control</h3>
                     <ul class="cmd-list">
                         <li><code>/gcnc &lt;text&gt;</code> &amp; <code>/ncemo &lt;text&gt;</code><span>Sabhi bots ek saath title change karenge</span></li>
-                        <li><code>/ncdelay &lt;sec&gt;</code> &amp; <code>/ncpause &lt;sec&gt;</code><span>Burst speed aur pause cycle control</span></li>
-                        <li><code>/pausegcnc</code> &amp; <code>/pauseall</code><span>Current chat ya sabhi loops stop</span></li>
-                        <li><code>/delay &lt;sec&gt;</code><span>Baaki loops ke liye speed control</span></li>
+                        <li><code>/ncturbo</code> &amp; <code>/ncdelay &lt;sec&gt;</code><span>Fast preset ya custom burst delay</span></li>
+                        <li><code>/ncpause &lt;sec&gt;</code> &amp; <code>/pausegcnc</code><span>Burst pause aur current chat stop</span></li>
+                        <li><code>/pauseall</code> &amp; <code>/delay &lt;sec&gt;</code><span>Sabhi loops stop / task delay</span></li>
                     </ul>
                 </div>
 
@@ -459,23 +460,20 @@ def only_owner(func):
 NCEMO_EMOJIS = ["😋","😝","😜","🤪","😑","🤫","🤭","🥱","🤗","😡","😠","😤","😎","🥸","😹","💫","⭐","✨","🔥","⚡"]
 
 def get_title_pool():
-    children = [b for b in bots if b.token != HOSTER_TOKEN]
-    return children if children else list(bots)
+    now = time.monotonic()
+    # Include all active bots so every bot in the group fires together, skipping bots currently on per-bot FloodWait
+    return [b for b in bots if bot_cooldowns.get(b.token, 0.0) <= now]
 
 async def _single_bot_title_set(bot, chat_id, title_text):
     try:
         await bot.set_chat_title(chat_id=chat_id, title=title_text)
-        return None
     except RetryAfter as e:
-        return float(getattr(e, "retry_after", 3))
-    except TelegramError as e:
-        err = str(e).lower()
-        # Ignore unadded / missing-permission / unchanged title errors so other bots keep going
-        if any(k in err for k in ("not found", "not a member", "kicked", "chat_not_modified", "not enough rights", "forbidden")):
-            return None
-        return None
+        wait_sec = float(getattr(e, "retry_after", 3)) + 0.5
+        bot_cooldowns[bot.token] = time.monotonic() + wait_sec
+    except TelegramError:
+        pass
     except Exception:
-        return None
+        pass
 
 async def bot_loop(chat_id, base, mode, notify_bot=None):
     i = 0
@@ -483,7 +481,7 @@ async def bot_loop(chat_id, base, mode, notify_bot=None):
     while True:
         pool = get_title_pool()
         if not pool:
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.25)
             continue
 
         emoji = NCEMO_EMOJIS[i % len(NCEMO_EMOJIS)]
@@ -495,24 +493,16 @@ async def bot_loop(chat_id, base, mode, notify_bot=None):
         if text == last_title:
             text = f"{base} {emoji} {(i + 1)}".strip()[:128]
 
-        # Run all active bots simultaneously in a fast burst instead of waiting on unadded bots
-        results = await asyncio.gather(
+        # Fire all ready bots together so unadded bots never stall the cycle
+        await asyncio.gather(
             *[_single_bot_title_set(b, chat_id, text) for b in list(pool)],
             return_exceptions=True,
         )
         last_title = text
         i += 1
 
-        max_retry = 0.0
-        for res in results:
-            if isinstance(res, (int, float)) and res > max_retry:
-                max_retry = float(res)
-
-        if max_retry > 0:
-            await asyncio.sleep(max_retry + 0.5)
-        else:
-            await asyncio.sleep(max(0.1, nc_delay))
-            await asyncio.sleep(max(0.0, nc_pause))
+        sleep_time = max(0.05, nc_delay) + max(0.0, nc_pause)
+        await asyncio.sleep(sleep_time)
 
 async def pfp_loop_task(bot, chat_id):
     while True:
@@ -668,7 +658,8 @@ async def assist_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "👑 **Group Name & Loop Management:**\n"
         "• `/gcnc <text>` - Start simultaneous name rotation burst.\n"
         "• `/ncemo <text>` - Start simultaneous emoji suffix burst.\n"
-        "• `/ncdelay <seconds>` - Set NC burst delay (min 0.1s).\n"
+        "• `/ncturbo` - Set fast NC preset (`0.15s` delay, `0.0s` pause).\n"
+        "• `/ncdelay <seconds>` - Set NC burst delay (min 0.05s).\n"
         "• `/ncpause <seconds>` - Set wait/pause after each burst.\n"
         "• `/pausegcnc` - Terminate loops in current chat.\n"
         "• `/pauseall` - Terminate all active loops.\n"
@@ -734,6 +725,13 @@ async def ncemo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"✨ All-bots emoji burst started (delay: {nc_delay}s, pause: {nc_pause}s).")
 
 @only_sudo
+async def ncturbo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global nc_delay, nc_pause
+    nc_delay = 0.15
+    nc_pause = 0.0
+    await update.message.reply_text("⚡ NC Turbo preset applied: `delay = 0.15s`, `pause = 0.0s`.", parse_mode="Markdown")
+
+@only_sudo
 async def ncdelay_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     global nc_delay
     if not context.args:
@@ -742,7 +740,7 @@ async def ncdelay_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         val = float(context.args[0])
         if val < 0:
             return await update.message.reply_text("⚠️ Delay cannot be negative.")
-        nc_delay = max(0.1, val)
+        nc_delay = max(0.05, val)
         await update.message.reply_text(f"✅ NC delay updated to `{nc_delay}s`", parse_mode="Markdown")
     except ValueError:
         await update.message.reply_text("⚠️ Invalid numerical format.")
@@ -1073,6 +1071,7 @@ def build_app(token):
     app.add_handler(CommandHandler("myid", myid))
     app.add_handler(CommandHandler("gcnc", gcnc))
     app.add_handler(CommandHandler("ncemo", ncemo))
+    app.add_handler(CommandHandler("ncturbo", ncturbo_cmd))
     app.add_handler(CommandHandler("ncdelay", ncdelay_cmd))
     app.add_handler(CommandHandler("ncpause", ncpause_cmd))
     app.add_handler(CommandHandler("pausegcnc", pausegcnc))
